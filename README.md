@@ -2,7 +2,6 @@
 
 A booking server for restaurants. Each restaurant's data is kept separate in the database, and the same table can't be booked twice at the same time.
 
-I had 8 hours, so I focused on those two things. My reasoning is in [DECISIONS.md](DECISIONS.md).
 
 ## Tools
 
