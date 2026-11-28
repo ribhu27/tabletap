@@ -1,116 +1,91 @@
 # TableTap
 
-MCP server for restaurant table bookings. One PostgreSQL schema per restaurant (tenant), so data is isolated at the database level, not just in app code.
+A small MCP server for restaurant table bookings. Each restaurant gets its own PostgreSQL schema and its own role, so one restaurant can never read another's bookings, even if the app code has a bug.
 
-Tools:
-- `list_bookings(date)`
-- `create_booking(table_id, guest_name, party_size, starts_at)`
-- `cancel_booking(booking_id)`
+I had 8 hours for this, so I spent them on the two things that matter most: **tenant isolation** and **no double bookings**. Both are enforced by the database rather than by app code, and both have tests. Design notes are in [DECISIONS.md](DECISIONS.md).
 
-Bookings are 2 hours long.
+## What it does
 
-## Requirements
+Three tools:
 
-- Python 3.11+ (tested on 3.15)
-- PostgreSQL 16+ (tested on 19), with `createdb` on the PATH or called by full path
-- Windows PowerShell for the commands below
+| Tool | What it does |
+|---|---|
+| `list_bookings(date)` | Confirmed bookings for that day (restaurant's local date) |
+| `create_booking(table_id, guest_name, party_size, starts_at)` | Books a table for 2 hours |
+| `cancel_booking(booking_id)` | Marks a booking cancelled |
 
-## Step by step
+The restaurant comes from the bearer token, never from a tool argument, so you can't ask for someone else's data.
 
-**1. Go to the project folder and create a virtualenv**
+## Run it
+
+Needs Python 3.11+ and PostgreSQL 16+. The commands below are for PowerShell.
 
 ```powershell
+# 1. Install
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-```
 
-**2. Create the database**
+# 2. Create the database
+createdb -U postgres -h localhost tabletap
 
-```powershell
-# create the DB once
-& "C:\Program Files\PostgreSQL\19\bin\createdb.exe" -U postgres -h localhost tabletap
-```
-
-**3. Set the two connection strings**
-
-```powershell
-$env:TABLETAP_ADMIN_URL = "postgresql://postgres:ADMIN_PASSWORD@localhost:5432/tabletap"
+# 3. Connection strings (pick your own app password)
+$env:TABLETAP_ADMIN_URL    = "postgresql://postgres:ADMIN_PASSWORD@localhost:5432/tabletap"
 $env:TABLETAP_DATABASE_URL = "postgresql://tabletap_app:APP_PASSWORD@localhost:5432/tabletap"
-```
 
-- `TABLETAP_ADMIN_URL` must use a superuser (e.g. `postgres`). It is used for setup and admin commands only.
-- `TABLETAP_DATABASE_URL` is what the server runs as. Pick your own app password (letters and numbers). It must have a password, or setup will refuse to run.
-
-**4. Initialise the database**
-
-```powershell
+# 4. One-time setup
 python -m tabletap.admin setup
-```
 
-This creates the `tabletap_app` login (only if it doesn't exist yet; an existing password is never changed) and the shared `public.tenants` registry. It also enables the `btree_gist` extension, which the double-booking constraint needs.
-
-**5. Add the demo restaurants**
-
-```powershell
-python -m tabletap.admin add spice --name "Spice Route" --timezone Asia/Kolkata --tables 2,4,6 --token demo-token-spice
+# 5. Add two demo restaurants
+python -m tabletap.admin add spice --name "Spice Route" --timezone Asia/Kolkata  --tables 2,4,6 --token demo-token-spice
 python -m tabletap.admin add olive --name "Olive House" --timezone Europe/London --tables 2,2,4 --token demo-token-olive
-```
 
-`--tables` is a comma-separated list of seats per table, so `2,4,6` means three tables seating 2, 4 and 6. Tables get IDs 1, 2, 3 in that order. Slugs must be lowercase letters, digits or `_`, start with a letter, and be at most 30 characters.
-
-**6. Start the server**
-
-```powershell
+# 6. Start the server  ->  http://127.0.0.1:8000/mcp
 python -m tabletap.server
 ```
 
-- Endpoint: `http://127.0.0.1:8000/mcp` (change the port with `TABLETAP_PORT`).
-- Every request needs `Authorization: Bearer <token>`. The demo tokens are for local use only.
+Send `Authorization: Bearer demo-token-spice` with every request.
 
-**7. Run the tests** (in the same terminal, with both variables set)
+- The admin URL must be a superuser. It's only used for setup and admin commands.
+- `--tables 2,4,6` means three tables with 2, 4 and 6 seats, numbered 1, 2 and 3.
+
+## Tests
 
 ```powershell
 pytest -v
 ```
 
-The tests drop and recreate a database called `tabletap_test`. Don't point them at data you care about.
+The tests cover isolation between restaurants, concurrent double-booking attempts, and onboarding. They drop and recreate a database called `tabletap_test`.
 
-## Adding and removing restaurants while the server runs
+## Adding or removing a restaurant
 
-No restart needed. Open a second terminal, set both environment variables, then:
+No restart needed, because tokens are checked on every request.
 
 ```powershell
-# add: leave out --token and a random one is generated and printed once
-python -m tabletap.admin add SLUG --name NAME --timezone ZONE --tables 2,4
-
-# remove: disables the token, keeps the data
-python -m tabletap.admin remove SLUG
+python -m tabletap.admin add SLUG --name NAME --timezone ZONE --tables 2,4   # prints a new token
+python -m tabletap.admin remove SLUG                                         # disables the token, keeps the data
 ```
 
-The server looks up the token on every request, so the change applies immediately.
+## How it works
 
-## Storage
+- **Registry:** `public.tenants` holds each restaurant's slug, timezone, schema, role and a SHA-256 hash of its token. Plain tokens are never stored.
+- **Per restaurant:** a schema `r_<slug>` with `restaurant_tables` and `bookings`, plus a role that can only touch that schema.
+- **Per request:** the token is hashed and looked up, then `SET ROLE` and `search_path` are set for that transaction only, so a pooled connection can't carry one restaurant into the next request.
+- **Double booking:** an exclusion constraint on `(table_id, time range)` for confirmed bookings. It holds under concurrent requests because Postgres does the check, not Python.
+- **Onboarding** runs in a single transaction, so a restaurant is either fully created or not created at all.
 
-- `public.tenants`: the registry. Stores slug, name, timezone, schema name, role name, a SHA-256 hash of the token, an active flag and `left_at`. Plain tokens are never stored.
-- Per tenant: schema `r_<slug>` with `restaurant_tables` and `bookings`.
-- Per tenant: database role `<database>__<slug>`, granted only on its own schema. The server connects as `tabletap_app`, which can read the registry and `SET ROLE` into tenant roles but does not inherit their grants.
-- Creating a tenant runs in one transaction, so it is either complete or not created at all.
-- Double booking is blocked by an exclusion constraint on `(table_id, tstzrange(starts_at, ends_at))` for confirmed bookings. It holds under concurrent inserts, because the check happens in the database, not in app code.
+## Rules
 
-## Schema resolution
-
-1. The server reads the bearer token from the request header. The tenant is never a tool argument, so a caller cannot ask for another restaurant's data.
-2. It hashes the token and looks it up among active tenants on each request.
-3. It opens a transaction and sets `role` and `search_path` with `set_config(..., true)`. Both are transaction-local, so pooled connections don't carry one restaurant's settings into the next request.
-4. Queries use unqualified table names and run inside the tenant's schema. Naming another schema is refused by PostgreSQL.
-
-The roles protect against mistakes in our own queries. They are not a defence against SQL injection, since injected SQL could `SET ROLE`. All values are passed as bound parameters for that reason. There is no TLS and no rate limiting, so this is for local use only.
-
-## Behaviour notes
-
-- `starts_at` needs a UTC offset (e.g. `+05:30`), must be in the future, and must be within 365 days.
-- `date` is the restaurant's local date. `list_bookings` returns the confirmed bookings starting that day.
+- `starts_at` needs a UTC offset (e.g. `2026-12-01T19:00:00+05:30`), must be in the future, and must be within the next year.
 - The party size must fit the table.
-- Opening hours are not enforced.
-- Cancelling sets `status` to `cancelled` and keeps the row. Cancelling twice does nothing harmful.
+- Cancelling keeps the row. Cancelling twice is harmless.
+
+## What I left out (8-hour scope)
+
+- **No opening hours.** You can book at 3am.
+- **Fixed bookings:** every booking is 2 hours, and tables can't be edited after onboarding.
+- **No TLS, rate limiting or token rotation.** Run it locally only.
+- **A removed restaurant can't be re-added** under the same slug.
+- **Roles are a safety net, not an injection defence.** Injected SQL could `SET ROLE`, which is why every query uses bound parameters.
+
+With more time, I'd add opening hours, token rotation and an audit log, in that order.
