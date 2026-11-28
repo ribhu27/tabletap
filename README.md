@@ -11,7 +11,7 @@ A booking server for restaurants. Each restaurant's data is kept separate in the
 
 ## How to run
 
-You need Python 3.11+ and PostgreSQL 16+.
+We will need Python 3.11+ and PostgreSQL 16+.
 
 ```powershell
 python -m venv .venv
